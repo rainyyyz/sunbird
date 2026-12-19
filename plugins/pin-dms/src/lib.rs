@@ -131,6 +131,7 @@ struct SavedState {
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Ready,
+   ReadySupplemental,
    ChannelCreate,
    ChannelUpdate,
    ChannelDelete,
@@ -182,6 +183,8 @@ struct State {
    storage_corrupt:         bool,
    user_key:                String,
    account_gen:             u64,
+   /// The accounts whose READY came.
+   accounts:                HashSet<u64>,
    custom_order:            bool,
    can_collapse_dm_section: bool,
    user_to_dm:              HashMap<u64, u64>,
@@ -478,6 +481,13 @@ impl State {
          };
          register_menu(&mut self.pin_actions, Hook::MenuPin, target, &pin);
       }
+   }
+
+   /// Whether `me` is the one account signed in. Events after READY don't name
+   /// theirs, and the plugin gets every account's.
+   fn alone(&self, me: Option<u64>) -> bool {
+      self.accounts.len() < 2
+         && me.is_none_or(|me| self.accounts.iter().all(|&account| account == me))
    }
 
    fn reset_account(&mut self, new_key: String) {
@@ -934,7 +944,7 @@ struct PinDms;
    grants: [gateway],
    platform: "desktop",
    description: "Pin private channels and group DMs into collapsible colored categories",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Based on Vencord's PinDMs by Ven and Aria",
 )]
 impl Plugin for PinDms {
@@ -953,6 +963,7 @@ impl Plugin for PinDms {
       };
       for (tag, ev) in [
          (Hook::Ready, GatewayEvent::Ready),
+         (Hook::ReadySupplemental, GatewayEvent::ReadySupplemental),
          (Hook::ChannelCreate, GatewayEvent::ChannelCreate),
          (Hook::ChannelUpdate, GatewayEvent::ChannelUpdate),
          (Hook::ChannelDelete, GatewayEvent::ChannelDelete),
@@ -1035,21 +1046,29 @@ impl Plugin for PinDms {
    async fn gateway_event(tag: Hook, payload: &Payload) {
       let json = payload.json();
       let me = current_user();
-      STATE.with_borrow_mut(|state| {
+      let alone = STATE.with_borrow_mut(|state| {
+         if tag == Hook::Ready {
+            let account = json.get("user").and_then(|user| user.get("id")?.unsigned());
+            state.accounts.extend(account);
+            let new_key = account_key(me);
+            if state.user_key != new_key {
+               state.reset_account(new_key);
+            }
+            state.sync_layout();
+         }
+         let alone = state.alone(me);
          match tag {
-            Hook::Ready => {
-               let new_key = account_key(me);
-               if state.user_key != new_key {
-                  state.reset_account(new_key);
-               }
-               if let Some(list) = json.get("private_channels") {
-                  for ch in list.items() {
+            Hook::Ready | Hook::ReadySupplemental if alone => {
+               // Discord may send a DM here before caching it.
+               for key in ["private_channels", "lazy_private_channels"] {
+                  for ch in json.get(key).map_or_else(Vec::new, |list| list.items()) {
                      ingest_channel_json(state, &ch, me);
                   }
                }
-               state.sync_layout();
             },
-            Hook::ChannelCreate | Hook::ChannelUpdate => ingest_channel_json(state, &json, me),
+            Hook::ChannelCreate | Hook::ChannelUpdate if alone => {
+               ingest_channel_json(state, &json, me);
+            },
             Hook::ChannelDelete => {
                if let Some(ch_id) = json.get("id").and_then(|v| parse_value_id(&v)) {
                   state.user_to_dm.retain(|_, known| *known != ch_id);
@@ -1061,8 +1080,10 @@ impl Plugin for PinDms {
             },
             _ => {},
          }
+         alone
       });
-      if tag == Hook::Ready {
+      // The cache is the front account's own.
+      if tag == Hook::Ready || (!alone && payload.guild().is_none()) {
          load_cached_channels().await;
       }
    }

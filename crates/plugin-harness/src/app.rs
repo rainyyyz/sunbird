@@ -49,6 +49,7 @@ use crate::{
    discord::{
       Device,
       Discord,
+      LazyChannel,
       username,
    },
    recorder::{
@@ -369,6 +370,8 @@ pub enum Change {
    /// The gateway session starts, which names the account and this
    /// device's voice session.
    SignedIn,
+   /// Another account's session starts beside the one in front.
+   OtherSignedIn,
    /// `user` joins voice channel `channel`, or leaves voice with `None`.
    Voice { user: u64, channel: Option<u64> },
    /// `user` is in voice channel `channel` with their microphone muted.
@@ -400,7 +403,7 @@ pub enum Change {
    /// The account no longer blocks or ignores `user`.
    Forgiven { user: u64 },
    /// The rest of the session arrives, with the presences of the friends
-   /// [`User::befriend`] made.
+   /// [`User::befriend`] made and the account's DMs and group DMs.
    Presences,
    /// The account's settings change, as [`App::hide_game_activity`] makes
    /// them.
@@ -439,7 +442,8 @@ struct Merged {
 
 #[derive(Serialize)]
 struct Supplemental {
-   merged_presences: Merged,
+   merged_presences:      Merged,
+   lazy_private_channels: Vec<LazyChannel>,
 }
 
 #[derive(Serialize)]
@@ -553,10 +557,11 @@ impl Change {
          })
       };
       let (event, data) = match self {
-         Self::SignedIn => {
+         Self::SignedIn | Self::OtherSignedIn => {
+            let other = u64::from(matches!(self, Self::OtherSignedIn));
             let ready = Ready {
                user:       ReadyUser {
-                  id: ACCOUNT.to_string(),
+                  id: (ACCOUNT + other).to_string(),
                },
                session_id: SESSION,
             };
@@ -642,7 +647,8 @@ impl Change {
                })
                .collect();
             let supplemental = Supplemental {
-               merged_presences: Merged { friends },
+               merged_presences:      Merged { friends },
+               lazy_private_channels: RECORDER.discord(|discord| discord.lazy_channels()),
             };
             ("READY_SUPPLEMENTAL", serde_json::to_string(&supplemental))
          },
